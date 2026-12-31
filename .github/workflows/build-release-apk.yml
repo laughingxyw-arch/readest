@@ -1,0 +1,163 @@
+name: Build and Publish Release APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-release-apk.yml'
+      - 'apps/readest-app/**'
+      - 'packages/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      NEXT_PUBLIC_APP_PLATFORM: tauri
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Initialize git submodules
+        run: git submodule update --init --recursive
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: zulu
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@0b6dd653ba04f4f93bf581ec31e66cbd7dcb644d # v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: platform-tools
+
+      - name: Install Android toolchain
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+        with:
+          key: readest-apk-arm64-release
+
+      - name: Install frontend dependencies
+        run: |
+          pnpm install --frozen-lockfile --prefer-offline
+          pnpm --filter @readest/readest-app setup-vendors
+
+      - name: Cache frontend compilation
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/readest-app/.next/cache
+          key: readest-next-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'apps/readest-app/next.config.mjs') }}-${{ github.sha }}
+          restore-keys: |
+            readest-next-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'apps/readest-app/next.config.mjs') }}-
+
+      - name: Build ARM64 release APK
+        working-directory: apps/readest-app
+        run: |
+          set -euo pipefail
+          export NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          version=$(node -p "require('./package.json').version")
+          echo "APP_VERSION=${version}" >> "$GITHUB_ENV"
+
+          rm -rf src-tauri/gen/android
+          pnpm tauri android init --ci --skip-targets-install
+          pnpm tauri icon ../../data/icons/readest-book.png
+          git checkout .
+          scripts/fetch-neutts-android.sh
+
+          printf '\norg.gradle.caching=true\n' >> src-tauri/gen/android/gradle.properties
+          android_dir="$PWD/src-tauri/gen/android"
+          cp ../../.github/android-test-signing.p12 "$android_dir/test-signing.p12"
+          printf 'keyAlias=androiddebugkey\npassword=android\nstoreFile=%s/test-signing.p12\n' "$android_dir" > "$android_dir/keystore.properties"
+
+          pnpm tauri android build --target aarch64 --apk
+          apk_dir=src-tauri/gen/android/app/build/outputs/apk
+          apk=$(find "$apk_dir" -type f -name '*-release.apk' -print -quit)
+          test -n "$apk"
+
+          apk_name="Readest_${version}_arm64.apk"
+          export APK_NAME="${apk_name}"
+          echo "APK_NAME=${apk_name}" >> "$GITHUB_ENV"
+          mkdir -p dist
+          cp "$apk" "dist/${apk_name}"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "dist/${apk_name}"
+          python3 - <<'PYVERIFY'
+          import os, zipfile
+          apk_path = os.path.join('dist', os.environ['APK_NAME'])
+          with zipfile.ZipFile(apk_path) as apk:
+              lib = apk.getinfo('lib/arm64-v8a/libreadestlib.so')
+              print(f'Rust library: {lib.file_size / 1024**2:.1f} MiB')
+              assert lib.file_size < 150 * 1024**2, 'Rust library still contains excessive debug data'
+          PYVERIFY
+          cd dist
+          sha256sum "${apk_name}" > SHA256SUMS
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: readest-${{ env.APP_VERSION }}-arm64
+          path: |
+            apps/readest-app/dist/${{ env.APK_NAME }}
+            apps/readest-app/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v${APP_VERSION}"
+          cat > release-notes.md <<NOTES
+          Readest ${APP_VERSION} ARM64 APK（基于官方主分支 [v${APP_VERSION}](https://github.com/readest/readest/releases/tag/v${APP_VERSION}) 源码在 GitHub Actions 编译）。
+
+          - 架构：ARM64 (\`aarch64\` / \`arm64-v8a\`)，适用于 Android 8.0+ 现代设备
+          - 内置官方 NeuTTS 本地语音引擎（与官方构建步骤一致）
+          - 签名：使用本仓库固定测试签名，与此前本仓库编译的 MiMo TTS 版本签名一致，可直接覆盖升级保留书籍、批注和设置；如果此前安装的是官方签名版，请先备份数据再卸载重装
+
+          Source commit: ${GITHUB_SHA}
+          Build run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          NOTES
+
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --draft \
+              --title "Readest ${APP_VERSION} (ARM64 APK)" \
+              --notes-file release-notes.md
+          fi
+          gh release upload "$tag" \
+            "apps/readest-app/dist/${APK_NAME}" \
+            "apps/readest-app/dist/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+          gh release edit "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false \
+            --latest \
+            --title "Readest ${APP_VERSION} (ARM64 APK)" \
+            --notes-file release-notes.md
